@@ -31,13 +31,17 @@ def test_shell_entrypoint_is_normalized_and_invoked_through_posix_shell() -> Non
     assert 'ENTRYPOINT ["/bin/sh", "/app/docker-entrypoint.sh"]' in dockerfile
 
 
-def test_compose_uses_public_backend_and_builds_frontend_with_client_settings() -> None:
+def test_compose_builds_backend_and_frontend_on_this_pc() -> None:
+    """미리 만든 이미지를 받지 않는다 — setup 이 이 PC 에서 두 이미지를 빌드한다 (v1.0.7). frontend 는 HTTPS 프록시다 (v1.1.0)."""
     backend, frontend = _service("backend"), _service("frontend")
-    assert "image: ghcr.io/jskim1102/rtsp-streaming-backend:latest" in backend
+    for name, service in (("backend", backend), ("frontend", frontend)):
+        assert re.search(rf"build:\s+context: \./{name}\b", service), f"{name} 을 이 PC 에서 빌드하지 않는다"
+        assert "ghcr.io" not in service
+    assert "image:" not in backend          # 이미지 이름은 compose 기본값(rtsp-streaming-backend) 그대로
     assert "pull_policy" not in backend
     assert "pull_policy: build" in frontend
     assert "http://127.0.0.1:8000/api/health" in backend
-    assert "http://127.0.0.1/" in frontend
+    assert "https://127.0.0.1/" in frontend  # 자체 서명 인증서일 수 있어 healthcheck 는 curl -k 로 본다
     assert re.search(r"depends_on:\s+backend:\s+condition: service_healthy", frontend)
 
 

@@ -20,7 +20,7 @@ cd rtsp-streaming
 
 ---
 
-* RTSP 카메라를 등록·수정·삭제하고, MediaMTX가 모든 코덱(H.264/H.265/MJPEG 등)을 H.264로 transcode해 브라우저에 WebRTC(WHEP)로 실시간 스트리밍하는 자립형 모듈.
+* RTSP 카메라를 등록·수정·삭제하고, H.264 카메라는 변환 없이, 그 밖의 코덱(H.265/MJPEG 등)은 MediaMTX가 H.264로 transcode해 브라우저에 WebRTC(WHEP)로 실시간 스트리밍하는 자립형 모듈.
 * NxN 자동 그리드(1줄 최대 4칸) 동시뷰 포함.
 * 백엔드(FastAPI)는 카메라 CRUD + MediaMTX 제어만 담당, 영상 디코딩은 안 거쳐 가벼운 부하.
 * `docker compose` 한 번으로 **backend + frontend + MediaMTX 세 컨테이너** 동시 실행.
@@ -35,7 +35,7 @@ cd rtsp-streaming
 | 변수 | 값 | 설명 |
 |---|---|---|
 | `FRONTEND_PORT` | 자동 | 웹페이지·API·영상 연결의 단일 입구 (HTTPS, 브라우저 접속 주소) |
-| `BACKEND_PORT` | 자동 | 백엔드 API 포트 (`./dev.sh` 개발 모드 전용, 외부에 안 열림) |
+| `BACKEND_PORT` | 자동 | 백엔드 API 포트 (`./dev.sh` 개발 모드 전용) |
 | `MEDIAMTX_WEBRTC_PORT` | 자동 | MediaMTX 영상 연결 포트 (이 PC 전용, 브라우저는 frontend 를 거침) |
 | `MEDIAMTX_ICE_UDP_PORT` | 자동 | MediaMTX 영상 데이터 포트 |
 | `MEDIAMTX_RTSP_PORT` | 자동 | MediaMTX RTSP 재송출 포트 |
@@ -71,7 +71,7 @@ cd rtsp-streaming
 | 서비스 | `.env` 변수 | 용도 | 개방 |
 |---|---|---|---|
 | Frontend | `FRONTEND_PORT` (tcp) | 웹페이지·API·영상&nbsp;연결 (HTTPS) | 필요 |
-| Backend | `BACKEND_PORT` (tcp) | API (개발&nbsp;모드&nbsp;전용) | 불필요 (안&nbsp;열림) |
+| Backend | `BACKEND_PORT` (tcp) | API (개발&nbsp;모드&nbsp;전용) | 불필요 |
 | MediaMTX&nbsp;WebRTC | `MEDIAMTX_WEBRTC_PORT` (tcp) | 영상&nbsp;연결&nbsp;시작 (frontend&nbsp;가&nbsp;넘김) | 불필요 (이&nbsp;PC&nbsp;전용) |
 | MediaMTX&nbsp;ICE | `MEDIAMTX_ICE_UDP_PORT` (udp·tcp) | **영상&nbsp;데이터** | 필요 |
 | MediaMTX&nbsp;RTSP | `MEDIAMTX_RTSP_PORT` (tcp) | RTSP&nbsp;재송출 | 불필요 |
@@ -79,6 +79,7 @@ cd rtsp-streaming
 
 * 개방 = 다른 기기에서 접속할 때 방화벽 개방 필요 여부.
 * 브라우저는 frontend(HTTPS) 하나로 화면·API·영상 연결을 모두 씀 — Backend·MediaMTX WebRTC 포트는 외부에 안 열림.
+* `./dev.sh` 개발 모드는 예외 — Backend 포트가 모든 주소에 열림 (같은 망에서 인증 없이 접근 가능).
 * ICE 포트는 필수 — 없으면 영상 안 나옴.
 * ICE 의 같은 번호 tcp 는 UDP 가 막힌 망용 예비.
 * RTSP 재송출은 브라우저 미사용.
