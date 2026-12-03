@@ -41,3 +41,4 @@ certs/*
 # host dev runner (./dev.sh)
 .dev.pids
 .dev-logs/
+/docs/rtsp-streaming-module.pdf
