@@ -34,7 +34,8 @@ class IpCam(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     # ffprobe 로 판별한 첫 비디오 코덱(h264·hevc 등) — 재등록 때 다시 판별하지 않고 쓴다.
     # None = 모름(판별 실패 또는 마이그레이션 전 카메라) → 재인코딩(libx264)하고, 동기화가 재등록할 때 다시 판별한다.
-    # 주소를 바꿀 때만 다시 판별한다 — 카메라 설정에서 코덱만 바꾸면 카메라를 지웠다 다시 등록해야 한다.
+    # 주소를 바꿀 때만 다시 판별한다 — 카메라 설정에서 코덱만 바꿔 h264 가 틀린 값이 되면,
+    # 동기화가 mediamtx 에 올라온 영상의 코덱을 보고 None 으로 되돌린다(재인코딩).
     codec: Mapped[str | None] = mapped_column(String(20), nullable=True)
     # 낙관적 락용 버전 — 새 카메라는 1, 수정 API 가 저장에 성공할 때마다 1 올린다 (이름만 바꿔도).
     # 화면이 받은 버전과 다르면 다른 사람이 먼저 수정한 것이라 저장을 거부한다(409).

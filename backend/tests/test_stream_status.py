@@ -123,6 +123,21 @@ def test_replace_all_sends_only_differences_and_drops_missing_paths():
     }
 
 
+def test_replace_all_ignores_codec_only_difference():
+    """track 코덱은 밖으로 보내지 않는다 — 코덱만 다른 보정은 update 를 만들지 않는다."""
+    hub = StreamStatusHub()
+    hub.apply_hook("ready", "ipcam-a", None)
+
+    def correct():
+        hub.replace_all({"ipcam-a": PathStatus(True, set(), {"H265"})})
+        hub.apply_hook("read", "ipcam-a", "r1")
+
+    events = asyncio.run(_events_after(hub, correct, 1))
+
+    assert _updates(events) == [("ipcam-a", True, 1)]
+    assert hub.snapshot() == {"ipcam-a": {"active": True, "readers": 1}}
+
+
 def test_mark_all_inactive_turns_every_path_off():
     hub = StreamStatusHub()
     hub.apply_hook("ready", "ipcam-a", None)

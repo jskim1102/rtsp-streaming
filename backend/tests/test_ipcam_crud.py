@@ -17,7 +17,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.mediamtx import camera_lock
+from app.mediamtx import StreamReconciler, camera_lock
+from app.stream_status import PathStatus, StreamStatusHub
 
 
 @pytest.fixture()
@@ -473,6 +474,30 @@ def test_name_only_update_does_not_probe(client, mtx):
 
     mtx["probe"].assert_not_called()
     assert _stored_codec(client, cam["stream_key"]) == "h264"
+
+
+def test_codec_fix_by_sync_does_not_conflict_with_open_edit_form(client, mtx):
+    """동기화가 코덱 저장값을 바로잡아도 버전은 그대로다.
+
+    수정 창을 열어 둔 사람의 저장이 409 를 받지 않고, 그 저장이 바로잡은 값을 h264 로 되돌리지도 않는다.
+    """
+    cam = client.post("/api/ipcams", json={"name": "c", "rtsp_url": "rtsp://x/c"}).json()  # h264, 버전 1
+    key = cam["stream_key"]
+    engine = create_engine(f"sqlite:///{client.db_path}")
+    with patch("app.mediamtx.list_path_status", return_value={key: PathStatus(True, set(), {"H265"})}), \
+         patch("app.mediamtx.list_config_paths", return_value={key}), \
+         patch("app.mediamtx.update_stream", return_value=True) as sync_update, \
+         Session(engine) as db:
+        StreamReconciler(StreamStatusHub()).run_once(db)
+    engine.dispose()
+    sync_update.assert_called_once_with(key, "rtsp://x/c", None)
+
+    resp = client.put(f"/api/ipcams/{cam['id']}", json={"name": "renamed", "rtsp_url": "rtsp://x/c", "version": 1})
+
+    assert resp.status_code == 200
+    assert resp.json()["version"] == 2
+    mtx["update"].assert_not_called()
+    assert _stored_codec(client, key) is None
 
 
 # ─── SSE 상태 푸시 (카메라별 stats 폴링 대체) ───

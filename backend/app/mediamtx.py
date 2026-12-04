@@ -11,6 +11,7 @@ import weakref
 from collections.abc import Callable
 
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import stream_status
@@ -106,6 +107,7 @@ def _transcode_command(rtsp_url: str, codec: str | None) -> str:
     코덱(`probe_codec` 결과, DB 에 저장된 값)으로 **정적 커맨드**를 만든다 — 셸 변수($C/$V) 분기를 쓰지
     않으므로 mediamtx 의 $VAR 치환과 충돌하지 않는다(3개 모듈이 포기했던 함정 회피).
     판별은 등록·주소 수정 때 한 번만 하고 저장해 재사용한다 — 재등록 때마다 ffprobe(최대 4초)를 돌리지 않게.
+    저장값 h264 가 틀린 값이 되면(카메라 설정에서 코덱만 바꿈) 동기화가 재인코딩으로 바꾼다 (StreamReconciler).
       - h264: `-c:v copy` 무손실 패스스루(재인코딩 0 → 화질 보존·CPU 0). WebRTC 네이티브
         코덱이라 그대로 송출. IDR 간격은 카메라 GOP 를 따른다(copy 라 강제 불가).
       - 그 외(H.265/MJPEG…) 또는 코덱 모름(None): libx264 재인코딩(WebRTC 호환 보장) +
@@ -254,7 +256,10 @@ def list_config_paths() -> set[str] | None:
 def list_path_status() -> dict[str, PathStatus] | None:
     """mediamtx path 상태 목록 (`GET /v3/paths/list`) — 이 모듈 형식의 path 만 고른다.
 
-    - 성공: `{stream_key: PathStatus(ready, 시청 세션 ID 집합)}`. 시청 세션 ID 는 훅의 MTX_READER_ID 와 같다.
+    - 성공: `{stream_key: PathStatus(ready, 시청 세션 ID 집합, track 코덱 이름 집합)}`. 시청 세션 ID 는 훅의 MTX_READER_ID 와 같다.
+    - track 코덱 이름은 올라온 영상이 있을 때만 온다(예: `H264` · `H265`). 응답에 `tracks` 가 없으면 빈 집합으로 둔다.
+    - `tracks` 는 mediamtx 1.19.1 에서 deprecated 표시 칸이다 — 이 칸이 사라지면 코덱 바로잡기가 조용히 꺼진다.
+      mediamtx 를 올릴 때 `tracks2[].codec` 으로 바꾼다.
     - 실패(연결 실패·200 아님): None. 설정 목록과 같은 이유로 로그를 남기지 않는다.
     - 설정 목록과 같은 이유로 기본 페이지(100개) 하나에 다 들어온다.
     """
@@ -267,7 +272,9 @@ def list_path_status() -> dict[str, PathStatus] | None:
         return None
     prefix = stream_key_prefix()
     return {
-        item["name"]: PathStatus(item["ready"], {reader["id"] for reader in item["readers"]})
+        item["name"]: PathStatus(
+            item["ready"], {reader["id"] for reader in item["readers"]}, set(item.get("tracks") or ())
+        )
         for item in resp.json()["items"]
         if item["name"].startswith(prefix)
     }
@@ -277,9 +284,11 @@ class StreamReconciler:
     """DB 카메라 목록에 mediamtx path 를 맞추고 상태를 보정한다 — 요청 처리와 분리된 백그라운드 동기화.
 
     - 상태 확인: mediamtx 상태 목록으로 상태 저장소(hub)를 바로잡는다. 훅이 빠지거나 순서가 뒤바뀐 경우의 보정이다.
+    - 틀린 코덱 저장값: h264 로 저장된 path 에 H.264 가 아닌 영상이 올라와 있으면 재인코딩 명령으로 바꾼다.
+      카메라 설정에서 코덱만 바꾼 경우다 — 주소가 그대로라 수정 API 는 다시 판별하지 않는다.
     - 빠진 path(DB 에만 있음): 재등록한다. mediamtx 가 재시작되면 동적 등록한 path 가 사라진다.
     - 남은 path(mediamtx 에만 있음): 이 모듈 형식만, 두 주기 연속 보이면 지운다.
-    - API 가 작업 중인 카메라(카메라 잠금이 잡힘)는 재등록하지 않고 다음 주기로 미룬다.
+    - API 가 작업 중인 카메라(카메라 잠금이 잡힘)는 재등록 · 코덱 바로잡기를 하지 않고 다음 주기로 미룬다.
     - mediamtx 조회 실패: 그 주기를 건너뛴다. 실패를 '경로 없음'으로 보면 재등록이 폭주한다.
     - 주기 사이에 남은 path 후보와 직전 연결 상태를 기억하므로 인스턴스 하나를 계속 쓴다.
     """
@@ -290,8 +299,17 @@ class StreamReconciler:
         self._connected: bool | None = None  # None = 첫 조회 전 (첫 성공은 '다시 연결됨'으로 보지 않음)
 
     def run_once(self, db: Session) -> None:
-        """동기화 한 주기 — 상태 확인 → DB 읽기 → mediamtx 목록 조회 → 빠진 path 재등록 → 남은 path 정리."""
-        # 상태 확인을 맨 앞에 둔다 — 대량 재등록으로 주기가 길어져도 주기마다 먼저 보정한다.
+        """동기화 한 주기 — 버전 읽기 → 상태 확인 → DB 읽기 → mediamtx 목록 조회 → 틀린 코덱 바로잡기 → 빠진 path 재등록 → 남은 path 정리."""
+        # 버전을 상태 목록보다 먼저 읽는다 — 코덱 바로잡기가 '상태 목록을 읽은 뒤 수정 API 가 저장을 마친 카메라'를 알아챈다.
+        # 이 읽기가 실패해도 상태 확인은 돈다 — 그 주기는 코덱 바로잡기만 쉰다(버전을 모르는 카메라는 건너뛴다).
+        # DB 가 계속 안 되면 아래 DB 읽기에서 주기가 실패하고 그 로그가 남는다.
+        try:
+            versions = dict(db.query(IpCam.stream_key, IpCam.version).all())
+        except SQLAlchemyError:
+            db.rollback()
+            versions = {}
+
+        # 상태 확인을 앞에 둔다 — 대량 재등록으로 주기가 길어져도 주기마다 먼저 보정한다.
         # 상태 목록 조회만 실패하면 이 단계만 건너뛴다 — 끊김 판단은 아래 설정 목록 기준이다.
         statuses = list_path_status()
         if statuses is not None:
@@ -316,6 +334,18 @@ class StreamReconciler:
             logger.info("mediamtx 다시 연결됨 — 동기화를 재개한다")
         self._connected = True
 
+        # 코덱 저장값이 틀린 카메라를 바로잡는다 — 올라온 영상이 있는데(ready) 그 코덱에 H.264 가 없는 path 다.
+        # 재인코딩 명령은 늘 H.264 를 올리므로, 걸리는 것은 재인코딩 없이 넘기는(-c:v copy) path 뿐이다.
+        # 재등록보다 먼저 한다 — 대량 재등록으로 늦어지면 영상 플레이어가 재접속(약 30초)을 포기한다.
+        for stream_key in sorted(statuses or {}):
+            status = statuses[stream_key]
+            if status.ready and status.codecs and "H264" not in status.codecs and stream_key in versions:
+                try:
+                    self._switch_to_transcode(db, stream_key, versions[stream_key])
+                except Exception:
+                    logger.exception("mediamtx path 코덱 바로잡기 실패: %s", stream_key)
+                    db.rollback()
+
         # 빠진 path 를 한 대씩 재등록한다 — 동시 등록은 하지 않는다.
         # 한 대에 등록 요청(최대 5초)이 걸린다. 코덱을 모르는 카메라는 ffprobe(최대 4초)가 더 든다.
         for stream_key in sorted(cams - paths):
@@ -335,6 +365,39 @@ class StreamReconciler:
                 logger.info("DB 에 없는 mediamtx path 제거: %s", stream_key)
                 orphans.discard(stream_key)
         self._orphan_candidates = orphans
+
+    @staticmethod
+    def _switch_to_transcode(db: Session, stream_key: str, version: int) -> None:
+        """코덱 저장값(h264)이 틀린 path 를 재인코딩 명령으로 바꾼다 — 실패하면 다음 주기에 다시 시도된다.
+
+        - 판별(ffprobe)은 하지 않는다 — mediamtx 가 알려 준 track 코덱이 근거다. 카메라에 연결을 더 붙이지 않는다.
+        - 순서는 수정 API 와 같다: mediamtx 갱신(DB 쓰기 락 없이, 최대 5초) → DB commit(짧은 쓰기 락).
+        - version 은 주기 처음(상태 목록을 읽기 전)에 읽은 버전이다.
+        """
+        # API 가 그 카메라를 작업 중이면 기다리지 않고 이번 주기만 건너뛴다.
+        lock = camera_lock(stream_key)
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            cam = db.query(IpCam).filter(IpCam.stream_key == stream_key).first()
+            # 지워졌으면 그만둔다.
+            # 버전이 올랐으면 상태 목록을 읽은 뒤 수정 API 가 저장을 마친 것이다 — 읽은 상태는 수정 전 path 의 것이라
+            # 이번 주기는 건너뛰고 다음 주기의 새 상태로 다시 본다.
+            # 짧은 틈은 남는다 — mediamtx(1.19.1)는 PATCH 에 200 을 돌려준 뒤에 path 를 새로 만든다. 수정 API 가 저장까지
+            # 마쳤는데 상태 목록에 아직 옛 path 의 코덱이 보이면, 새 주소의 H.264 카메라가 재인코딩으로 바뀐다
+            # (영상은 나오고, 재등록 때 다시 판별된다).
+            # 저장값이 h264 가 아니면 이미 재인코딩 명령이다 — 주기마다 PATCH 를 되풀이하지 않는다.
+            if cam is None or cam.version != version or cam.codec != "h264":
+                return
+            logger.info("h264 로 저장된 path 에 다른 코덱 영상이 올라옴 → 재인코딩으로 바꾼다: %s", stream_key)
+            # PATCH 하면 mediamtx 가 path 를 새로 만든다 — 돌던 ffmpeg 가 끝나고, 영상 플레이어의 다음 재접속이 새 명령을 띄운다.
+            if update_stream(stream_key, cam.rtsp_url, None):
+                # 모름(None)으로 둔다 — mediamtx 의 코덱 이름은 ffprobe 이름과 달라 옮겨 적지 않는다. 재등록 때 다시 판별해 채운다.
+                # 버전은 올리지 않는다 — 사용자가 바꾼 내용이 아니다.
+                cam.codec = None
+                db.commit()
+        finally:
+            lock.release()
 
     @staticmethod
     def _register_missing(db: Session, stream_key: str) -> None:

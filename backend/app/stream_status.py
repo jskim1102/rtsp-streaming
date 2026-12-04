@@ -55,6 +55,9 @@ class PathStatus:
 
     ready: bool = False
     readers: set[str] = field(default_factory=set)
+    # mediamtx 상태 목록이 알려 주는 track 코덱 이름(예: "H264" · "H265") — 동기화가 코덱 저장값이 틀렸는지 볼 때만 쓴다.
+    # 밖으로 보내지 않는다 (public 에 넣지 않는다). 훅으로 만든 항목에는 없다(빈 집합).
+    codecs: set[str] = field(default_factory=set)
 
     def public(self) -> dict:
         """밖으로 보내는 값 — active 는 ready, readers 는 시청 세션 수다 (사람 수 아님)."""

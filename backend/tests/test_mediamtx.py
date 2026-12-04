@@ -4,13 +4,16 @@ payload + rtsp_url injection 가드.
 
 import logging
 import os
+import sqlite3
 import subprocess
 import tempfile
 import threading
+from contextlib import closing
 from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 import app.mediamtx as mediamtx
@@ -246,10 +249,11 @@ def sessions(monkeypatch):
 
 @pytest.fixture()
 def mtx_calls():
-    """작업이 부르는 등록·제거를 mock — 실 httpx 호출 차단."""
+    """작업이 부르는 등록·갱신·제거를 mock — 실 httpx 호출 차단."""
     with patch("app.mediamtx.register_stream", return_value=True) as register, \
+         patch("app.mediamtx.update_stream", return_value=True) as update, \
          patch("app.mediamtx.remove_stream", return_value=True) as remove:
-        yield {"register": register, "remove": remove}
+        yield {"register": register, "update": update, "remove": remove}
 
 
 def _add_cam(sessions, stream_key: str, rtsp_url: str = "rtsp://cam/1", codec: str | None = None) -> None:
@@ -616,6 +620,248 @@ def test_sync_loop_feeds_global_status_hub(sessions):
         mediamtx.run_sync_loop(stop, sessions, interval=0)
 
     assert hub.snapshot() == {"ipcam-a": {"active": True, "readers": 0}}
+
+
+# ─── 코덱 저장값 바로잡기 (재인코딩 없이 넘기는 path 에 H.264 가 아닌 영상이 올라온 경우) ───
+
+
+def _version(sessions, stream_key: str) -> int:
+    with sessions() as s:
+        return s.query(IpCam.version).filter(IpCam.stream_key == stream_key).scalar()
+
+
+def _assert_db_writable(sessions) -> None:
+    """다른 연결이 쓰기 락을 바로 얻어야 한다 — 외부 통신하는 동안 락을 잡고 있지 않다는 뜻이다."""
+    with closing(sqlite3.connect(sessions.kw["bind"].url.database, timeout=0.1)) as con:
+        con.execute("BEGIN IMMEDIATE")  # 락이 잡혀 있으면 0.1초 뒤 'database is locked'
+        con.rollback()
+
+
+def test_reconcile_switches_to_transcode_when_camera_codec_changed(sessions, mtx_calls, _stub_probe_codec):
+    """h264 로 저장된 카메라가 (카메라 설정에서 코덱만 바꿔) H.265 를 보내면 재인코딩 명령으로 바꾼다.
+
+    주소가 그대로라 수정 API 는 다시 판별하지 않는다 — mediamtx 상태 목록의 tracks 가 판단 근거다.
+    mediamtx 응답(JSON)부터 읽는다. 설정 목록도 같은 응답에서 name 만 읽는다.
+    """
+    _add_cam(sessions, "ipcam-a", codec="h264")
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {"itemCount": 1, "pageCount": 1, "items": [
+        {"name": "ipcam-a", "ready": True, "tracks": ["H265"], "readers": [{"type": "webRTCSession", "id": "r1"}]},
+    ]}
+
+    with patch.object(mediamtx, "MEDIAMTX_API", "http://mtx:9997"), \
+         patch("app.mediamtx.httpx.get", return_value=resp):
+        with sessions() as db:
+            mediamtx.StreamReconciler(StreamStatusHub()).run_once(db)
+
+    mtx_calls["update"].assert_called_once_with("ipcam-a", "rtsp://cam/1", None)
+    # 모름(None)으로 둔다 — 재인코딩하고, 재등록 때 다시 판별한다.
+    assert _stored_codec(sessions, "ipcam-a") is None
+    # 사용자가 바꾼 내용이 아니라 버전은 올리지 않는다.
+    assert _version(sessions, "ipcam-a") == 1
+    # 판별(ffprobe)도 재등록도 하지 않는다.
+    _stub_probe_codec.assert_not_called()
+    mtx_calls["register"].assert_not_called()
+
+
+def test_reconcile_leaves_codec_alone_when_track_is_h264(sessions, mtx_calls):
+    """올라온 영상이 저장값과 같으면(H.264) 아무것도 하지 않는다 — 주기마다 PATCH 하지 않는다."""
+    _add_cam(sessions, "ipcam-a", codec="h264")
+    status = {"ipcam-a": PathStatus(True, {"r1"}, {"H264"})}
+
+    _run_cycles(sessions, [{"ipcam-a"}, {"ipcam-a"}], statuses=[status, status])
+
+    mtx_calls["update"].assert_not_called()
+    assert _stored_codec(sessions, "ipcam-a") == "h264"
+
+
+@pytest.mark.parametrize("status", [
+    None,  # 상태 목록 조회 실패
+    {},  # 상태 목록에 그 path 가 없음
+    {"ipcam-a": PathStatus(False, set())},  # 카메라가 꺼져 있거나 아무도 보지 않음 — 영상이 올라오지 않는다
+    {"ipcam-a": PathStatus(False, set(), {"H265"})},
+    {"ipcam-a": PathStatus(True, {"r1"})},  # 영상은 올라왔지만 코덱을 알 수 없음 (tracks 없는 응답)
+], ids=["status-list-failed", "path-missing", "not-ready", "not-ready-with-track", "ready-without-track"])
+def test_reconcile_keeps_stored_codec_when_stream_codec_is_unknown(sessions, mtx_calls, _stub_probe_codec, status):
+    """카메라가 꺼져 있는 등 올라온 영상의 코덱을 알 수 없으면 저장값을 건드리지 않는다 — 아는 값을 모름으로 덮지 않는다."""
+    _add_cam(sessions, "ipcam-a", codec="h264")
+
+    _run_cycles(sessions, [{"ipcam-a"}], statuses=[status])
+
+    mtx_calls["update"].assert_not_called()
+    _stub_probe_codec.assert_not_called()
+    assert _stored_codec(sessions, "ipcam-a") == "h264"
+
+
+@pytest.mark.parametrize("codec", [None, "hevc"])
+def test_reconcile_codec_fix_only_touches_paths_stored_as_h264(sessions, mtx_calls, codec):
+    """저장값이 h264 가 아니면 이미 재인코딩 명령이다 — 무엇이 올라와 있든 PATCH 를 되풀이하지 않는다."""
+    _add_cam(sessions, "ipcam-a", codec=codec)
+
+    _run_cycles(sessions, [{"ipcam-a"}], statuses=[{"ipcam-a": PathStatus(True, set(), {"H265"})}])
+
+    mtx_calls["update"].assert_not_called()
+    assert _stored_codec(sessions, "ipcam-a") == codec
+
+
+def test_reconcile_retries_codec_fix_when_patch_fails(sessions, mtx_calls):
+    """PATCH 가 실패하면 저장값을 그대로 두고 다음 주기에 다시 시도한다."""
+    _add_cam(sessions, "ipcam-a", codec="h264")
+    status = {"ipcam-a": PathStatus(True, set(), {"H265"})}
+    mtx_calls["update"].return_value = False
+
+    _run_cycles(sessions, [{"ipcam-a"}], statuses=[status])
+    assert _stored_codec(sessions, "ipcam-a") == "h264"
+
+    mtx_calls["update"].return_value = True
+    _run_cycles(sessions, [{"ipcam-a"}], statuses=[status])
+    assert mtx_calls["update"].call_count == 2
+    assert _stored_codec(sessions, "ipcam-a") is None
+
+
+def test_reconcile_skips_codec_fix_for_camera_locked_by_api(sessions, mtx_calls):
+    """API 가 작업 중인 카메라는 기다리지 않고 그 주기만 건너뛴다."""
+    _add_cam(sessions, "ipcam-a", codec="h264")
+    status = {"ipcam-a": PathStatus(True, set(), {"H265"})}
+
+    with mediamtx.camera_lock("ipcam-a"):
+        _run_cycles(sessions, [{"ipcam-a"}], statuses=[status])
+    mtx_calls["update"].assert_not_called()
+    assert _stored_codec(sessions, "ipcam-a") == "h264"
+
+    _run_cycles(sessions, [{"ipcam-a"}], statuses=[status])
+    mtx_calls["update"].assert_called_once_with("ipcam-a", "rtsp://cam/1", None)
+
+
+def test_reconcile_skips_codec_fix_when_api_update_lands_after_status_read(sessions, mtx_calls):
+    """상태 목록을 읽는 사이 수정 API 가 저장을 마쳤으면(버전이 오름) 그 주기는 건너뛴다.
+
+    읽은 상태는 수정 전 path 의 것이다 — 그것으로 새 주소의 코덱 저장값을 덮지 않는다.
+    """
+    _add_cam(sessions, "ipcam-a", "rtsp://cam/old", codec="h264")
+
+    def status_then_api_update():
+        with sessions() as api_db:
+            api_db.query(IpCam).filter(IpCam.stream_key == "ipcam-a").update(
+                {"rtsp_url": "rtsp://cam/new", "version": IpCam.version + 1})
+            api_db.commit()
+        return {"ipcam-a": PathStatus(True, set(), {"H265"})}
+
+    reconciler = mediamtx.StreamReconciler(StreamStatusHub())
+    with patch("app.mediamtx.list_config_paths", return_value={"ipcam-a"}), \
+         patch("app.mediamtx.list_path_status", side_effect=status_then_api_update):
+        with sessions() as db:
+            reconciler.run_once(db)
+
+    mtx_calls["update"].assert_not_called()
+    assert _stored_codec(sessions, "ipcam-a") == "h264"
+    assert _version(sessions, "ipcam-a") == 2
+
+
+def test_reconcile_codec_fix_calls_mediamtx_without_db_lock(sessions, mtx_calls):
+    """PATCH(최대 5초) 동안 DB 쓰기 락을 잡지 않고, 그 카메라의 작업 잠금은 잡고 있다."""
+    _add_cam(sessions, "ipcam-a", codec="h264")
+    locked = []
+
+    def update(stream_key, rtsp_url, codec):
+        _assert_db_writable(sessions)
+        locked.append(mediamtx.camera_lock(stream_key).locked())
+        return True
+
+    mtx_calls["update"].side_effect = update
+
+    _run_cycles(sessions, [{"ipcam-a"}], statuses=[{"ipcam-a": PathStatus(True, set(), {"H265"})}])
+
+    assert locked == [True]
+    assert not mediamtx.camera_lock("ipcam-a").locked()
+    assert _stored_codec(sessions, "ipcam-a") is None
+
+
+def test_reconcile_codec_fix_failure_does_not_block_others(sessions, mtx_calls, caplog):
+    """한 대의 바로잡기 실패가 다른 카메라의 재등록과 남은 path 정리를 막지 않는다."""
+    _add_cam(sessions, "ipcam-a", "rtsp://cam/a", codec="h264")
+    _add_cam(sessions, "ipcam-b", "rtsp://cam/b", codec="h264")
+    status = {"ipcam-a": PathStatus(True, set(), {"H265"})}
+    mtx_calls["update"].side_effect = RuntimeError("갱신 중 예상 못 한 오류")
+
+    with caplog.at_level(logging.ERROR, logger="rtsp-streaming"):
+        _run_cycles(sessions, [{"ipcam-a", "ipcam-zz"}, {"ipcam-a", "ipcam-zz"}], statuses=[status, status])
+
+    assert mtx_calls["register"].call_args_list[-1].args == ("ipcam-b", "rtsp://cam/b", "h264")
+    mtx_calls["remove"].assert_called_once_with("ipcam-zz")
+    assert _stored_codec(sessions, "ipcam-a") == "h264"
+    assert any("ipcam-a" in r.getMessage() for r in caplog.records)
+
+
+def test_reconcile_codec_fix_ignores_path_missing_from_db(sessions, mtx_calls, caplog):
+    """DB 에 없는 이 모듈 형식의 path 에 H.264 가 아닌 영상이 올라와 있어도 바로잡지 않는다 — 오류 로그도 남기지 않는다."""
+    status = {"ipcam-zz": PathStatus(True, {"r1"}, {"H265"})}
+
+    with caplog.at_level(logging.ERROR, logger="rtsp-streaming"):
+        _run_cycles(sessions, [{"ipcam-zz"}], statuses=[status])
+
+    mtx_calls["update"].assert_not_called()
+    assert caplog.records == []
+
+
+def test_reconcile_fixes_codec_before_reregistering(sessions, mtx_calls):
+    """코덱 바로잡기가 빠진 path 재등록보다 먼저다 — 대량 재등록으로 늦어지면 영상 플레이어가 재접속을 포기한다."""
+    _add_cam(sessions, "ipcam-a", "rtsp://cam/a", codec="h264")
+    _add_cam(sessions, "ipcam-b", "rtsp://cam/b", codec="h264")
+    order = []
+    mtx_calls["update"].side_effect = lambda *args: order.append("update") or True
+    mtx_calls["register"].side_effect = lambda *args: order.append("register") or True
+
+    # ipcam-b 가 정렬 순서로는 뒤다 — 바로잡을 카메라를 뒤에 둬 '이름순이라 먼저'와 구분한다.
+    _run_cycles(sessions, [{"ipcam-b"}], statuses=[{"ipcam-b": PathStatus(True, set(), {"H265"})}])
+
+    assert order == ["update", "register"]
+
+
+def _db_down() -> OperationalError:
+    return OperationalError("SELECT", {}, Exception("db down"))
+
+
+def test_reconcile_corrects_status_before_db_read_fails(sessions, mtx_calls):
+    """DB 읽기가 실패하는 주기에도 상태 보정은 돈다 — 주기는 그 뒤의 DB 읽기에서 실패한다."""
+    hub = StreamStatusHub()
+    status = {"ipcam-a": PathStatus(True, {"r1"}, {"H265"})}
+
+    with patch("app.mediamtx.list_config_paths", return_value={"ipcam-a"}), \
+         patch("app.mediamtx.list_path_status", return_value=status):
+        with sessions() as db, patch.object(db, "query", side_effect=_db_down()):
+            with pytest.raises(OperationalError):
+                mediamtx.StreamReconciler(hub).run_once(db)
+
+    assert hub.snapshot() == {"ipcam-a": {"active": True, "readers": 1}}
+    mtx_calls["update"].assert_not_called()
+
+
+def test_reconcile_skips_only_codec_fix_when_version_read_fails(sessions, mtx_calls):
+    """버전 읽기만 실패하면 그 주기는 코덱 바로잡기만 쉰다 — 상태 보정과 재등록은 그대로 돈다."""
+    _add_cam(sessions, "ipcam-a", "rtsp://cam/a", codec="h264")
+    _add_cam(sessions, "ipcam-b", "rtsp://cam/b", codec="h264")
+    hub = StreamStatusHub()
+    status = {"ipcam-a": PathStatus(True, {"r1"}, {"H265"})}
+
+    with patch("app.mediamtx.list_config_paths", return_value={"ipcam-a"}), \
+         patch("app.mediamtx.list_path_status", return_value=status):
+        with sessions() as db:
+            real_query = db.query
+            failures = [_db_down()]  # 첫 읽기(버전)만 실패한다
+
+            def query(*entities):
+                if failures:
+                    raise failures.pop()
+                return real_query(*entities)
+
+            with patch.object(db, "query", side_effect=query):
+                mediamtx.StreamReconciler(hub).run_once(db)
+
+    assert hub.snapshot() == {"ipcam-a": {"active": True, "readers": 1}}
+    mtx_calls["update"].assert_not_called()
+    assert _stored_codec(sessions, "ipcam-a") == "h264"
+    mtx_calls["register"].assert_called_once_with("ipcam-b", "rtsp://cam/b", "h264")
 
 
 # ─── 조건부 transcode: h264=passthrough(copy) / 그 외=libx264 (CEO #97 화질 정본) ───
