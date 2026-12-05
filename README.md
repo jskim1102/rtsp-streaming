@@ -130,5 +130,8 @@ sudo ufw allow <MEDIAMTX_ICE_UDP_PORT>/tcp   # MediaMTX ICE (UDP 막힌 망용 �
   * 사내망·VPN 처럼 믿을 수 있는 망에 둘 것.
   * frontend 가 단일 입구 — 백엔드 포트는 외부에 안 열리고, 요청 횟수·동시 연결 수를 IP 기준으로 제한.
   * rtsp 비밀번호는 응답에서 `***`로 마스킹.
+* **이전 버전에서 올린 경우 영상 시청용 비밀번호 재생성**
+  * 이전 버전은 영상 시청용 비밀번호(`MEDIAMTX_VIEWER_PASS`)를 화면 코드에 담아, 화면에 접속하는 누구나 읽을 수 있었음.
+  * `.env` 의 `MEDIAMTX_VIEWER_PASS` 를 비우고 setup 스크립트를 다시 실행 — 새 값 자동 생성.
 * 카메라 등록은 MediaMTX 등록이 성공해야 저장.
 * MediaMTX가 준비되기 전 잠깐은 등록이 실패할 수 있으나 곧 정상화.
