@@ -42,3 +42,4 @@ certs/*
 .dev.pids
 .dev-logs/
 /docs/rtsp-streaming-module.pdf
+/docs/rtsp-streaming-module.pptx
